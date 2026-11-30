@@ -1,192 +1,164 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-APP_NAME="Telegram"
-APK="Telegram.apk"
-DECOMPILE_DIR="Decompile"
-UNSIGNED_APK="unsigned_tg.apk"
+export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:--Xms512m -Xmx5g}"
 
-# Adjust according to available RAM.
-# 2G is safer on GitHub Codespaces / low-RAM environments.
-export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -Xms512m -Xmx5g"
+APK="Telegram.apk"
+DECOMPILE="Decompile"
+OUTPUT="rebuilt_unsigned.apk"
 
 log() {
-    printf '%s\n' "$*"
+    printf '\n[%s] %s\n' "$(date '+%H:%M:%S')" "$*"
 }
 
 die() {
-    printf 'ERROR: %s\n' "$*" >&2
+    echo
+    echo "ERROR: $*" >&2
     exit 1
 }
 
-command -v python3 >/dev/null || die "python3 not found"
-command -v requests >/dev/null 2>&1 || true
-command -v java >/dev/null || die "java not found"
-command -v apktool >/dev/null || die "apktool not found"
-command -v keytool >/dev/null || die "keytool not found"
+require_cmd() {
+    command -v "$1" >/dev/null 2>&1 || die "Command not found: $1"
+}
 
-download_apk() {
-    log "Downloading ${APP_NAME}.apk..."
+log "=== TOOLCHAIN ==="
+
+require_cmd java
+require_cmd apktool
+require_cmd keytool
+
+java -version 2>&1 | head -n 3
+echo
+apktool --version
+echo
+echo "apktool path : $(command -v apktool)"
+echo "apktool real : $(readlink -f "$(command -v apktool)" 2>/dev/null || true)"
+
+log "=== APK ==="
+
+if [[ ! -f "$APK" ]]; then
+    log "Downloading Telegram APK..."
 
     python3 - <<'PY'
-import requests
+import urllib.request
 
 url = "https://telegram.org/dl/android/apk"
 out = "Telegram.apk"
 
-with requests.get(
+req = urllib.request.Request(
     url,
-    stream=True,
-    timeout=(15, 120),
-    headers={
-        "User-Agent": "Mozilla/5.0"
-    },
-) as response:
-    response.raise_for_status()
+    headers={"User-Agent": "Mozilla/5.0"}
+)
 
+with urllib.request.urlopen(req, timeout=120) as r:
     with open(out, "wb") as f:
-        for chunk in response.iter_content(chunk_size=1024 * 1024):
-            if chunk:
-                f.write(chunk)
+        while True:
+            chunk = r.read(1024 * 1024)
+            if not chunk:
+                break
+            f.write(chunk)
 
 print(f"Downloaded: {out}")
 PY
-}
+fi
 
-show_apk_certificate() {
-    log ""
-    log "=== APK CERTIFICATE ==="
+[[ -s "$APK" ]] || die "$APK is empty"
 
-    keytool \
-        -printcert \
-        -jarfile "$APK" || {
-            log "WARNING: keytool certificate inspection failed."
-            return 0
-        }
-}
+ls -lh "$APK"
 
-clean_decompile() {
-    if [[ -d "$DECOMPILE_DIR" ]]; then
-        log "Removing previous ${DECOMPILE_DIR}/..."
-        rm -rf "$DECOMPILE_DIR"
-    fi
-}
+log "=== CERTIFICATE ==="
 
-decompile_apk() {
-    log ""
-    log "=== APKTOOL DECOMPILE ==="
+keytool -printcert -jarfile "$APK" 2>&1 || true
 
-    apktool d \
-        -f \
-        -r \
-        "$APK" \
-        -o "$DECOMPILE_DIR"
+log "=== CLEAN WORKSPACE ==="
 
-    log "Decompile completed."
-}
+rm -rf "$DECOMPILE"
 
-inspect_smali() {
-    log ""
-    log "=== SMALI INSPECTION ==="
+log "=== DECOMPILE ==="
 
-    if [[ ! -d "$DECOMPILE_DIR" ]]; then
-        die "${DECOMPILE_DIR}/ does not exist."
-    fi
+apktool d \
+    -f \
+    -r \
+    "$APK" \
+    -o "$DECOMPILE"
 
-    log ""
-    log "[AndroidUtilities candidates]"
+[[ -d "$DECOMPILE" ]] || die "Decompile directory was not created"
 
-    find "$DECOMPILE_DIR" \
-        -type f \
-        -name '*AndroidUtilities*.smali' \
-        -print \
-        | head -100 || true
+log "=== STRUCTURE ==="
 
-    log ""
-    log "[UserConfig candidates]"
+echo
+echo "DEX:"
+find "$DECOMPILE" \
+    -maxdepth 1 \
+    -type d \
+    -name 'smali*' \
+    -print \
+    | sort
 
-    find "$DECOMPILE_DIR" \
-        -type f \
-        -name '*UserConfig*.smali' \
-        -print \
-        | head -100 || true
+echo
+echo "SMALI COUNT:"
+find "$DECOMPILE" \
+    -type f \
+    -name '*.smali' \
+    | wc -l
 
-    log ""
-    log "[All smali directories]"
+echo
+echo "ANDROIDUTILITIES:"
+find "$DECOMPILE" \
+    -type f \
+    -name '*AndroidUtilities*.smali' \
+    -print \
+    | head -50
 
-    find "$DECOMPILE_DIR" \
-        -maxdepth 2 \
+echo
+echo "USERCONFIG:"
+find "$DECOMPILE" \
+    -type f \
+    -name '*UserConfig*.smali' \
+    -print \
+    | head -50
+
+log "=== TEST BUILD ==="
+
+rm -f "$OUTPUT"
+
+set +e
+
+apktool b \
+    "$DECOMPILE" \
+    -r \
+    -o "$OUTPUT"
+
+RC=$?
+
+set -e
+
+if [[ "$RC" -ne 0 ]]; then
+    echo
+    echo "========================================"
+    echo "APKTOOL BUILD FAILED"
+    echo "========================================"
+    echo "exit code : $RC"
+    echo "java      : $(java -version 2>&1 | head -n 1)"
+    echo "apktool   : $(apktool --version 2>&1 | head -n 1)"
+    echo "heap      : ${JAVA_TOOL_OPTIONS:-<unset>}"
+    echo
+
+    echo "Failing smali buckets:"
+    find "$DECOMPILE" \
+        -maxdepth 1 \
         -type d \
         -name 'smali*' \
-        -print
-}
+        -print \
+        | sort
 
-verify_smali_tree() {
-    log ""
-    log "=== SMALI STATISTICS ==="
+    exit "$RC"
+fi
 
-    local count
+[[ -s "$OUTPUT" ]] || die "Build reported success but output APK is missing"
 
-    count="$(
-        find "$DECOMPILE_DIR" \
-            -type f \
-            -name '*.smali' \
-            -print \
-            | wc -l
-    )"
+log "=== BUILD SUCCESS ==="
 
-    log "Smali files: $count"
+ls -lh "$OUTPUT"
 
-    if [[ "$count" -eq 0 ]]; then
-        die "No smali files found."
-    fi
-}
-
-build_apk() {
-    log ""
-    log "=== APKTOOL BUILD ==="
-
-    rm -rf "${DECOMPILE_DIR}/build"
-
-    # Do NOT add arbitrary patching here.
-    # This stage is only responsible for validating that the
-    # decoded APK can be reconstructed.
-    apktool b \
-        "$DECOMPILE_DIR" \
-        -o "$UNSIGNED_APK"
-
-    [[ -s "$UNSIGNED_APK" ]] ||
-        die "APK build reported success but output is missing."
-
-    log "Built: $UNSIGNED_APK"
-}
-
-show_result() {
-    log ""
-    log "=== RESULT ==="
-
-    ls -lh \
-        "$APK" \
-        "$UNSIGNED_APK"
-
-    log ""
-    sha256sum \
-        "$APK" \
-        "$UNSIGNED_APK"
-}
-
-main() {
-    download_apk
-    show_apk_certificate
-
-    clean_decompile
-    decompile_apk
-
-    inspect_smali
-    verify_smali_tree
-
-    build_apk
-    show_result
-}
-
-main "$@"
+sha256sum "$APK" "$OUTPUT"
