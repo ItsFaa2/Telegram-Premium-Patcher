@@ -49,7 +49,7 @@ def decompile_apk():
 def edit_smali_file(output_dir, sha256_value):
     smali_file_path = None
     for root, dirs, files in os.walk(output_dir):
-        if "AndroidUtilities.smali" in files:
+        find Decompile -type f -name '*AndroidUtilities*.smali'
             smali_file_path = os.path.join(root, "AndroidUtilities.smali")
             break
 
